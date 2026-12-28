@@ -1,0 +1,225 @@
+name: 补齐片单
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 操作（默认只预览，正式合并会提交到 main）
+        type: choice
+        required: true
+        default: 只预览
+        options:
+          - 只预览
+          - 合并一次
+          - 合并并开启每日更新
+          - 关闭每日更新
+  schedule:
+    - cron: '17 21 * * *'  # 北京时间次日 05:17，GitHub 可能延迟
+
+permissions:
+  contents: write
+
+# 和原有 sync.yml 共用分组，避免同时写 movies.json。
+concurrency:
+  group: ltx-sync
+  cancel-in-progress: false
+
+jobs:
+  catalogue:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+      - name: 对比并按所选模式处理
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 -I - <<'PY'
+          # 仅合并可使用的目录文字。来源及署名：
+          # https://github.com/LargeFace/jasna-ltx （状态和文字）
+          # https://github.com/liqman/ltx-catalogue （文字，原始目录 ltxlib.dpdns.org）
+          # 不下载外部脚本，不复制媒体、封面、下载链接、字幕或账户数据。
+          import csv, datetime as dt, io, json, os, pathlib, re, subprocess, unicodedata
+          from urllib.request import urlopen
+
+          P = pathlib.Path
+          target = P('data/movies.json')
+          flag = P('.github/catalog-daily.enabled')
+          report = P(os.environ['GITHUB_STEP_SUMMARY'])
+          mode = os.environ.get('MODE', '只预览')
+          daily = os.environ['GITHUB_EVENT_NAME'] == 'schedule'
+          utc = dt.timezone.utc
+
+          def log(s):
+              print(s)
+              with report.open('a', encoding='utf8') as f:
+                  print(s, file=f)
+
+          def git(*args):
+              subprocess.run(['git', *args], check=True)
+
+          def save(*paths):
+              git('add', '--', *map(str, paths))
+              git('-c','user.name=github-actions[bot]', '-c',
+                  'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+                  'commit','-m','同步片单目录 · '+mode)
+              git('push','origin','HEAD:main')
+              log('已提交至 main。')
+
+          if daily:
+              if not flag.is_file():
+                  log('未开启每日合并，跳过。')
+                  raise SystemExit
+              mode = '每日更新'
+          elif mode == '关闭每日更新':
+              if flag.exists():
+                  flag.unlink()
+                  save(flag)
+              log('已关闭本工作流的每日合并。原 sync.yml 不受影响。')
+              raise SystemExit
+          elif mode not in ('只预览','合并一次','合并并开启每日更新'):
+              raise SystemExit('未知操作，已停止。')
+
+          def fetch(path):
+              with urlopen('https://raw.githubusercontent.com/'+path,timeout=80) as r:
+                  body = r.read(64*1024*1024+1)
+              if len(body)>64*1024*1024:
+                  raise ValueError('来源文件超出 64 MiB，停止。')
+              return body.decode('utf-8-sig')
+
+          def key(v):
+              if not isinstance(v,str):
+                  return ''
+              return unicodedata.normalize('NFKC',v).upper().strip().replace('‐','-').replace('–','-')
+
+          def state(r):
+              p,c = r.get('pending'),r.get('confirmed')
+              if type(p) is bool:
+                  return None if type(c) is bool and p==c else p
+              if p is None and type(c) is bool:
+                  return not c
+              return None
+
+          def index(rows):
+              d,dupes = {},set()
+              for r in rows:
+                  if not isinstance(r,dict):
+                      raise ValueError('记录格式异常，停止。')
+                  k=key(r.get('code'))
+                  if k in d:
+                      dupes.add(k)
+                  if k:
+                      d[k]=r
+              return d,dupes
+
+          def text(s,n=260):
+              if not isinstance(s,str):
+                  return ''
+              s=re.sub(r'[\x00-\x1f\x7f<>]', ' ',s).strip()
+              if re.search(r'(?i)(?:[a-z]+://|magnet:|javascript:|data:)',s):
+                  return ''
+              return s.translate(str.maketrans({'"':'＂',"'":'’','`':'｀','\\':'＼','&':'＆'}))[:n]
+
+          def date(s):
+              try:
+                  return dt.date.fromisoformat(str(s)[:10]).isoformat()
+              except ValueError:
+                  return ''
+
+          def make(k,a,b):
+              def field(f):
+                  return text(a.get(f)) or text(b.get(f))
+              title=field('title') or field('title_zh') or k
+              actors=a.get('actors') or b.get('actors') or []
+              if isinstance(actors,str):
+                  actors=actors.split('|')
+              if not isinstance(actors,list):
+                  actors=[]
+              actors=[text(x,70) for x in actors[:35] if text(x,70)]
+              ad=a.get('added_at')
+              if type(ad) not in (float,int) or not 1000000000000<=ad<=4102444800000:
+                  day=date(b.get('added_at')) or date(ad)
+                  ad=int(dt.datetime.fromisoformat(day).replace(tzinfo=utc).timestamp()*1000) if day else 0
+              return dict(code=k, title=title, title_zh=field('title_zh') or title,
+                  actors=actors, added_at=int(ad), date=date(field('date')), maker=field('maker'),
+                  series=field('series'),director=field('director'),pending=state(a) is not False,
+                  comments=0,cover='',genres=[],likers=0,link='',linkPending=True,linkType='',
+                  links=[],lists=0,missing=False,pending_links=[],people=0,rawScore=0,score=0,
+                  shot='',size=0,subtitle='',url='',votes=0,waiting=False)
+
+          if target.is_symlink() or target.parent.is_symlink() or flag.is_symlink():
+              raise ValueError('文件路径异常。')
+          root=json.loads(target.read_text(encoding='utf-8-sig'))
+          items=root['items']
+          if not isinstance(items,list) or not items:
+              raise ValueError('本站 items 为空或格式异常。')
+          base,dup0=index(items)
+          if len(base)<len(items)*0.8:
+              raise ValueError('本站编号字段异常。')
+          source=json.loads(fetch('LargeFace/jasna-ltx/main/data/movies.json'))
+          rows=source['items'] if isinstance(source,dict) else source
+          if not isinstance(rows,list):
+              raise ValueError('LargeFace 文件结构有变。')
+          large,dup1=index(rows)
+          csv.field_size_limit(2**22)
+          reader=csv.DictReader(io.StringIO(fetch('liqman/ltx-catalogue/main/data/ltx_catalogue.csv')))
+          if not {'code','title'} <= set(reader.fieldnames or []):
+              raise ValueError('liqman CSV 列名有变。')
+          other,dup2=index(reader)
+          if min(len(large),len(other))<1000 or sum(state(v) is not None for v in large.values())<1000:
+              raise ValueError('来源条目过少或缺少明确状态，未写入。')
+          before=len(items)
+          up=add_ok=add_wait=skipped=0
+          for k in sorted(large.keys() | other.keys()):
+              if k in dup0 or k in dup1 or k in dup2 or not re.fullmatch(r'[A-Z0-9][A-Z0-9._+-]{1,63}',k):
+                  skipped+=1
+                  continue
+              a=large.get(k,{})
+              if k in base:
+                  old=base[k]
+                  if state(old) is True and state(a) is False:
+                      old['pending']=False
+                      if 'confirmed' in old:
+                          old['confirmed']=True
+                      up+=1
+                  continue
+              new=make(k,a,other.get(k,{}))
+              items.append(new)
+              if new['pending']:
+                  add_wait+=1
+              else:
+                  add_ok+=1
+
+          changes=up+add_ok+add_wait
+          if changes:
+              root['updated_at']=dt.datetime.now(utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+          out=json.dumps(root,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()
+          log('## 片单对比 · '+mode+'\n')
+          log(f'本站 **{before}** → 预计 **{len(items)}** 条，合并后约 {len(out)/1048576:.2f} MiB。\n')
+          log(f'- 新增已确认 {add_ok} 条，新增待确认 {add_wait} 条')
+          log(f'- 已有记录由待确认转为已确认 {up} 条')
+          log(f'- 跳过重复或异常编号 {skipped} 个，删除 0 条')
+          log(f'- LargeFace {len(large)} 个编号，liqman {len(other)} 个编号')
+          log('\n确认状态来自 LargeFace 明确标记。仅 CSV 收录的新增记录为待确认。不会复制视频或链接。\n')
+          if len(out)>=25*1024**2:
+              raise SystemExit('超出本站单文件安全范围，停止。请先分片。')
+          if mode=='只预览':
+              log('仅预览，没有改动。正式运行会重新获取当时的数据。')
+              raise SystemExit
+          if daily and changes>500:
+              raise SystemExit('单日变化超过 500 条，暂停本次写入，请手动预览核对。')
+          paths=[]
+          if changes:
+              target.write_bytes(out)
+              paths.append(target)
+          if mode=='合并并开启每日更新' and not flag.exists():
+              flag.write_text('enabled\n')
+              paths.append(flag)
+          if paths:
+              save(*paths)
+          else:
+              log('没有需要提交的变更。')
+          log('每日合并'+('已开启。' if flag.is_file() else '未开启。'))
+          PY
