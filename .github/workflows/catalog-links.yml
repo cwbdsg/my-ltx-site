@@ -1,0 +1,179 @@
+name: 补单条链接
+on:
+  workflow_dispatch:
+    inputs:
+      code:
+        description: 本站番号（只处理这一条）
+        required: true
+        type: string
+      address:
+        description: 自填可公开的 ed2k 地址（选填，留空检查本站及两份公开片单，勿填私密数据）
+        required: false
+        type: string
+      choice:
+        description: 留空只预览。确认有权公开后，填摘要中的选择码，写入公开仓库
+        type: string
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: ltx-sync
+  cancel-in-progress: false
+jobs:
+  link:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: main
+      - name: 核对本站记录并处理所选地址
+        env:
+          ITEM_CODE: ${{ inputs.code }}
+          ADDRESS: ${{ inputs.address }}
+          CHOICE: ${{ inputs.choice }}
+        run: |
+          python3 -I - <<'PY'
+          # 只检查指定的一条目录记录，不取回媒体，不从标题推测文件地址。
+          import csv, datetime as dt, hashlib, io, json, os, pathlib, re, subprocess, unicodedata
+          from urllib.request import urlopen
+          from urllib.parse import unquote, quote
+
+          def note(s):
+              print(s)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as out:
+                  out.write(s+'\n\n')
+
+          def stop(msg):
+              note(msg)
+              raise SystemExit(1)
+
+          def key(s):
+              return unicodedata.normalize('NFKC',str(s)).strip().upper().replace('‐','-').replace('–','-')
+
+          code=key(os.environ['ITEM_CODE'])
+          choice=os.environ.get('CHOICE','').strip().upper()
+          manual=os.environ.get('ADDRESS','').strip()
+          if not re.fullmatch(r'[A-Z0-9][A-Z0-9._+-]{1,63}',code):
+              stop('请只填一个番号。')
+          if choice and not re.fullmatch('[A-F0-9]{12}',choice):
+              stop('选择码格式有误，请先留空运行预览。')
+          file=pathlib.Path('data/movies.json')
+          if file.is_symlink() or file.parent.is_symlink():
+              stop('数据文件路径异常。')
+          root=json.loads(file.read_text(encoding='utf-8-sig'))
+          def matches(rows):
+              return [r for r in rows if isinstance(r,dict) and key(r.get('code',''))==code]
+          rows=matches(root['items'])
+          if len(rows)!=1:
+              stop(f'本站找到 {len(rows)} 条匹配记录。需要唯一匹配，未写入。')
+          row=rows[0]
+          note(f'## {code} · '+('核对后写入' if choice else '只预览'))
+          ls=row.get('links') or []
+          if not isinstance(ls,list) or any(not isinstance(i,str) for i in ls):
+              stop('本站 links 结构异常，未改动。')
+          dl=row.get('download') or {}
+          main=row.get('link') or ''
+          first=(ls[0] if ls else '') or (dl.get('link') if isinstance(dl,dict) else '') or ''
+          note('详情 link '+('已有值' if main else '为空')+'，列表首项 '+('已有值' if first else '为空')+'。')
+          if main and ls and ls[0] and main==ls[0]:
+              note('两处已有一致地址，无需补录。请核对 Cloudflare 部署版本和浏览器缓存。')
+              raise SystemExit
+
+          # CSV 可能把几条地址放在一个单元格中。ed2k 自身含有竖线，不能按竖线拆字段。
+          pat=re.compile(r'ed2k://[|]file[|]([^|\r\n]{1,1500})[|]([1-9][0-9]{0,15})[|]([a-fA-F0-9]{32})[|]/',re.I)
+          options={}
+          def collect(v,source):
+              if isinstance(v,list):
+                  for item in v:
+                      collect(item,source)
+                  return
+              if not isinstance(v,str):
+                  return
+              for m in pat.finditer(v):
+                  name,size,h=m.groups()
+                  name=unquote(name)
+                  if not name.strip() or re.search(r'[\x00-\x1f\x7f/\\|]',name):
+                      continue
+                  url='ed2k://|file|'+quote(name,safe='-_.~')+'|'+size+'|'+h.upper()+'|/'
+                  if len(url)>2400:
+                      continue
+                  options.setdefault((size,h.upper()),[url,set()])[1].add(source)
+
+          existing=main or first
+          if existing:
+              if not isinstance(existing,str) or not pat.fullmatch(existing):
+                  stop('已有其他格式或扩展链接，保留原值，本次跳过。')
+              if first and main and first!=main:
+                  stop('本站详情与列表已有不同地址，不自动覆盖。')
+              collect(existing,'本站保留的地址')
+              if options:
+                  next(iter(options.values()))[0]=existing
+          elif manual:
+              if not pat.fullmatch(manual):
+                  stop('请粘贴一条标准 ed2k 文件地址。不要填网页、文件名或分享口令。')
+              collect(manual,'自行提供')
+          else:
+              def fetch(path):
+                  with urlopen('https://raw.githubusercontent.com/'+path,timeout=45) as r:
+                      b=r.read(64*1024*1024+1)
+                  if len(b)>64*1024*1024:
+                      raise ValueError()
+                  return b.decode('utf-8-sig')
+              def large():
+                  obj=json.loads(fetch('LargeFace/jasna-ltx/main/data/movies.json'))
+                  return obj['items'] if isinstance(obj,dict) else obj
+              def liq():
+                  csv.field_size_limit(4*1024*1024)
+                  reader=csv.DictReader(io.StringIO(fetch('liqman/ltx-catalogue/main/data/ltx_catalogue.csv')))
+                  if not {'code','links'} <= set(reader.fieldnames or []):
+                      raise ValueError()
+                  return reader
+              failures=0
+              for provider,load in [('LargeFace',large),('liqman',liq)]:
+                  try:
+                      found=matches(load())
+                      if len(found)!=1:
+                          note(f'{provider} 匹配 {len(found)} 条，跳过。')
+                          continue
+                      r=found[0]
+                      collect(r.get('link'),provider)
+                      collect(r.get('links'),provider)
+                      note(provider+(' 有标准 ed2k 地址。' if any(provider in z[1] for z in options.values()) else ' 有记录，未找到标准 ed2k 地址。'))
+                  except Exception as ex:
+                      failures+=1
+                      note(provider+' 暂时无法读取或格式变化 · '+type(ex).__name__)
+              if failures==2:
+                  stop('两份片单均无法读取。可稍后重试，或自行提供可公开的地址。')
+
+          if not options:
+              note('没有可补的标准 ed2k 地址。可在第二栏提供自己有权公开的完整地址，再留空第三栏预览。未写入。')
+              if choice:
+                  raise SystemExit(1)
+              raise SystemExit
+          picked=[]
+          for (size,h),(url,sources) in options.items():
+              token=hashlib.sha256((code+'\n'+url).encode()).hexdigest()[:12].upper()
+              note(f'- {int(size)/(1024**3):.1f}G · {size} 字节 · {", ".join(sorted(sources))} · 选择码 `{token}`')
+              if token==choice:
+                  picked.append(url)
+          if not choice:
+              note('未改动。若有权公开并确认版本，请再次运行，保持前两栏不变，在第三栏填选中的选择码。地址格式通过不代表资源有效或内容已验证。')
+              raise SystemExit
+          if len(picked)!=1:
+              stop('未匹配到上次选择的版本，请重新预览。')
+          url=picked[0]
+          row.update(link=url,links=[url]+[x for x in ls if x and x!=url],linkType='ed2k',linkPending=False)
+          root['updated_at']=dt.datetime.now(dt.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+          out=json.dumps(root,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()
+          if len(out)>=25*1024**2:
+              stop('文件过大，未提交。')
+          file.write_bytes(out)
+          def git(*args):
+              subprocess.run(['git',*args],check=True)
+          git('add','--',str(file))
+          git('-c','user.name=github-actions[bot]','-c','user.email=41898282+github-actions[bot]@users.noreply.github.com','commit','-m','补齐一条目录链接 '+code,'--',str(file))
+          git('push','origin','HEAD:main')
+          note('已提交到 main。只改了本条的链接字段和片单更新时间，未改变确认状态。请等待 Cloudflare 部署完成后刷新。')
+          PY
