@@ -354,8 +354,8 @@ def main():
     n["added"] = (n.get("added") or 0) + len(added)
     n["checked_at"] = int(time.time() * 1000)
     n["ok"] = True
-    json.dump(data, open(DATA, "w", encoding="utf-8"),
-              ensure_ascii=False, separators=(",", ":"))
+    from ltx_parts import publish
+    publish(DATA, data)
     log("已写入，总条数:", len(data["items"]))
     log("SYNC_STATUS=ok candidates=%d added=%d filled=%d" % (len(ids), len(added), filled))
     return 0

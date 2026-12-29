@@ -33,8 +33,7 @@
     WAITERS.push(cb);
     if (LOADING) return;
     LOADING = true;
-    fetch('data/movies.json')
-      .then(function (r) { return r.json(); })
+    window.ltxUnifiedV1()
       .then(function (d) {
         DATA = d;
         DATA.__byCode = {};
@@ -42,7 +41,7 @@
         WAITERS.forEach(function (f) { try { f(DATA); } catch (e) { } });
         WAITERS = [];
       })
-      .catch(function () { WAITERS = []; });
+      .catch(function () { LOADING = false; WAITERS = []; });
   }
 
   /* ---------- 卡片 ---------- */
@@ -336,7 +335,7 @@
         '<div class="row"><b>状态</b>' + (it.link ? '已有下载链接' : '待补链接') + '</div>' +
         '<div class="xdp-actors-inline" id="xdp-actors"></div>' +
         '<div class="xdp-btns">' +
-        (it.link ? '<button class="xdp-btn pri" id="xdp-copy">复制 ed2k</button>' : '') +
+        (it.link ? '<button class="xdp-btn pri" id="xdp-copy">复制链接</button>' : '') +
         (it.url ? '<a class="xdp-btn" href="' + esc(it.url) + '" target="_blank" rel="noopener">打开 JavDB</a>' : '') +
         '<button class="xdp-btn" id="xdp-more">更多同类</button>' +
         '</div></div></div>' +
@@ -382,9 +381,28 @@
         ai.appendChild(b);
       });
 
-      if ($('#xdp-copy')) {
-        $('#xdp-copy').onclick = function () {
-          try { navigator.clipboard.writeText(it.link); this.textContent = '已复制'; } catch (e) { }
+      const copy = $('#xdp-copy');
+      if (copy) {
+        const versions = it.links?.length ? it.links : [it.link];
+        let sel;
+        if (versions.length > 1) {
+          sel = document.createElement('select');
+          sel.setAttribute('aria-label','选择版本');
+          sel.style.cssText='max-width:100%;font-size:14px;padding:6px;border-radius:6px';
+          versions.forEach((link,i) => {
+            const bytes = Number(link.split('|')[3]);
+            const label = link.startsWith('magnet:') ? '磁力' : 'ed2k · '+(bytes/1073741824).toFixed(2)+' GiB';
+            const pending = (it.pending_links || []).includes(link) ? ' · 待确认' : '';
+            sel.add(new Option('版本 '+(i+1)+' · '+label+pending,String(i)));
+          });
+          sel.value = String(Math.max(0,versions.indexOf(it.link)));
+          sel.onchange = () => {copy.textContent='复制链接'};
+          copy.before(sel);
+        }
+        copy.onclick = async function () {
+          const v = versions[sel ? Number(sel.value) : 0];
+          try { await navigator.clipboard.writeText(v); copy.textContent='已复制'; }
+          catch (err) { window.prompt('请手动复制',v); }
         };
       }
       if ($('#xdp-more')) {
