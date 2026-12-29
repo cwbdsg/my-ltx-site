@@ -1,0 +1,275 @@
+name: 全站自动补链接
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 只处理有权公开的目录。写入会提交到公开的 main 分支
+        type: choice
+        required: true
+        default: 全站补齐并开启每日更新
+        options:
+          - 全站补齐并开启每日更新
+          - 只预览
+          - 仅补齐一次
+          - 关闭每日补链接
+  schedule:
+    - cron: '47 22 * * *' # 北京时间 06:47，实际启动时间由 GitHub 调度
+
+permissions:
+  contents: write
+concurrency:
+  group: ltx-sync
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: main
+      - name: 全站匹配、核对与补缺
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 -I - <<'PY'
+          # 只读取公开目录的文本，不执行来源代码，不连接文件分享网络。
+          # 目录来源 https://github.com/LargeFace/jasna-ltx
+          # 及 https://github.com/liqman/ltx-catalogue (原始目录 ltxlib.dpdns.org)
+          import base64, csv, datetime, io, json, os, re, subprocess, time, unicodedata
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from urllib.parse import quote, unquote, parse_qsl
+          from urllib.request import urlopen
+
+          db=Path('data/movies.json')
+          flag=Path('.github/auto-links.enabled')
+          mode=os.environ.get('MODE','')
+          scheduled=os.environ.get('GITHUB_EVENT_NAME')=='schedule'
+          enable='全站补齐并开启每日更新'
+          preview='只预览'
+
+          def note(s):
+              print(s[:220])
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  f.write(s+'\n\n')
+
+          def fail(s):
+              note('**未提交** '+s)
+              raise SystemExit(1)
+
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+
+          def commit(paths,label):
+              previous=git('rev-parse','HEAD')
+              git('add','--',*map(str,paths))
+              git('-c','user.name=github-actions[bot]','-c',
+                  'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+                  'commit','-m',label,'--',*map(str,paths))
+              try:
+                  git('push','origin','HEAD:main')
+              except subprocess.CalledProcessError:
+                  fail('推送未确认。请检查 main 是否有新提交或写入限制，必要时重新运行。未强制覆盖。')
+              note('已提交到 main。提交前版本 `'+previous[:12]+'`，新版本 `'+git('rev-parse','HEAD')[:12]+'`。')
+
+          if any(p.is_symlink() for p in [flag,flag.parent,db,db.parent]):
+              fail('仓库路径异常。')
+          if scheduled:
+              if not flag.is_file():
+                  note('未开启每日补链接，跳过。')
+                  raise SystemExit
+              mode='每日自动补链接'
+          elif mode=='关闭每日补链接':
+              if flag.exists():
+                  flag.unlink()
+                  commit([flag],'关闭每日补链接')
+              note('已关闭自动补链接，原有片单同步任务不受影响。')
+              raise SystemExit
+          elif mode not in (enable,preview,'仅补齐一次'):
+              fail('无法识别操作。')
+          note('## 全站链接检查 · '+mode)
+          data=json.loads(db.read_text(encoding='utf-8-sig'))
+          rows=data.get('items')
+          if not isinstance(rows,list) or not rows or not all(isinstance(r,dict) for r in rows):
+              fail('本站 items 结构异常。')
+
+          def key(r):
+              v=r.get('code')
+              if not isinstance(v,str):
+                  return ''
+              v=unicodedata.normalize('NFKC',v).upper().strip().replace('‐','-').replace('–','-')
+              return v if re.fullmatch(r'[A-Z0-9][A-Z0-9._+-]{1,63}',v) else ''
+
+          def fetch(path):
+              limit=64*1024**2
+              for i in range(3):
+                  try:
+                      with urlopen('https://raw.githubusercontent.com/'+path,timeout=55) as resp:
+                          buf=resp.read(limit+1)
+                      if len(buf)>limit:
+                          fail('外部目录超过读取上限。')
+                      return buf.decode('utf-8-sig')
+                  except OSError:
+                      if i==2:
+                          fail('无法读取 '+path.split('/')[0]+' 目录，未根据不完整的来源发布。')
+                      time.sleep(2**i)
+
+          # 不能用 split('|')，地址本身也有分隔符。仅保留基本文件标识，不带额外来源参数。
+          ed=re.compile(r'ed2k://[|]file[|]([^|\r\n]{1,1500})[|]([1-9][0-9]{0,15})[|]([a-f0-9]{32})[|]/',re.I)
+          mag=re.compile(r'magnet:\?([^|\s"<>]{1,8192})',re.I)
+          def candidates(v):
+              if not isinstance(v,str):
+                  return
+              for m in ed.finditer(v):
+                  name,size,h=m.groups()
+                  name=unquote(name)
+                  if not name.strip() or re.search(r'[\x00-\x1f\x7f/\\|\ufffd]',name):
+                      continue
+                  if re.search(r'[.](exe|scr|cmd|bat|msi|lnk|js|vbs|ps1|apk|com|jar|html?|url|hta)\s*$',name,re.I):
+                      continue
+                  uri='ed2k://|file|'+quote(name,safe='-_.~')+'|'+size+'|'+h.upper()+'|/'
+                  if len(uri)<=2400:
+                      yield ('ed2k',size,h.upper()),uri
+              for m in mag.finditer(v):
+                  for k,val in parse_qsl(m[1]):
+                      if k.lower()!='xt' or not val.lower().startswith('urn:btih:'):
+                          continue
+                      h=val[9:].upper()
+                      if re.fullmatch(r'[A-Z2-7]{32}',h):
+                          h=base64.b32decode(h).hex().upper()
+                      if re.fullmatch('[0-9A-F]{40}',h):
+                          yield ('magnet','',h),'magnet:?xt=urn:btih:'+h
+
+          def catalogue(source,name):
+              idx={}
+              duplicate=set()
+              for r in source:
+                  if not isinstance(r,dict):
+                      fail(name+' 记录格式异常。')
+                  k=key(r)
+                  if not k:
+                      continue
+                  if k in idx:
+                      duplicate.add(k)
+                      continue
+                  values=[r.get('link')]
+                  ls=r.get('links')
+                  values.extend(ls if isinstance(ls,list) else [ls])
+                  items={}
+                  for val in values:
+                      for ident,url in candidates(val):
+                          items.setdefault(ident,url)
+                  idx[k]=items
+              total=sum(bool(v) for v in idx.values())
+              if len(idx)<1000 or not total:
+                  fail(name+' 的记录数量或链接字段异常。')
+              note(f'{name} 收录 {len(idx)} 个编号，其中 {total} 个有可识别的地址。')
+              return idx,duplicate
+
+          src=json.loads(fetch('LargeFace/jasna-ltx/main/data/movies.json'))
+          a,ad= catalogue(src['items'] if isinstance(src,dict) else src,'LargeFace')
+          del src
+          csv.field_size_limit(4*1024**2)
+          reader=csv.DictReader(io.StringIO(fetch('liqman/ltx-catalogue/main/data/ltx_catalogue.csv')))
+          if not {'links','code'}<=set(reader.fieldnames or []):
+              fail('liqman 目录列名变化。')
+          b,bd=catalogue(reader,'liqman')
+          del reader
+          freq=Counter(key(r) for r in rows)
+          problems=defaultdict(list)
+          stats=Counter()
+          def resolve(k):
+              if k in ad or k in bd:
+                  return None,'来源编号重复'
+              x,y=a.get(k,{}),b.get(k,{})
+              for kind in ['ed2k','magnet']:
+                  left={i for i in x if i[0]==kind}
+                  right={i for i in y if i[0]==kind}
+                  if not left and not right:
+                      continue
+                  valid=left&right if left and right else left|right
+                  if len(valid)!=1:
+                      return None,'同类地址冲突或版本不唯一'
+                  ident=next(iter(valid))
+                  return (kind,x.get(ident) or y[ident]),None
+              return None,'未找到支持的地址'
+
+          def handle(r,k):
+              if not k or freq[k]!=1:
+                  return '本站编号重复或异常'
+              main=r.get('link') or ''
+              ls=r.get('links') or []
+              dl=r.get('download') or {}
+              if not isinstance(main,str) or not isinstance(ls,list) or not isinstance(dl,dict) or not all(isinstance(i,str) for i in ls):
+                  return '本站字段格式异常'
+              first=next((s for s in ls if s), '')
+              old=dl.get('link') or ''
+              if not isinstance(old,str) or len({v for v in [main,first,old] if v})>1:
+                  return '本站已有地址不一致'
+              if main and ls and ls[0]==main:
+                  stats['kept']+=1
+                  return
+              url=main or first or old
+              if url:
+                  if ed.fullmatch(url) and list(candidates(url)):
+                      kind='ed2k'
+                  elif mag.fullmatch(url) and list(candidates(url)):
+                      kind='magnet'
+                  else:
+                      return '保留本站其他格式'
+                  stats['repair']+=1
+              else:
+                  result,err=resolve(k)
+                  if err:
+                      return err
+                  kind,url=result
+                  stats[kind]+=1
+              if not main:
+                  r['link']=url
+              if not ls or not ls[0]:
+                  r['links']=[url]+[s for s in ls if s and s!=url]
+              r['linkType']=kind
+              r['linkPending']=False
+
+          for n,r in enumerate(rows,1):
+              k=key(r)
+              error=handle(r,k)
+              if error:
+                  problems[error].append(k or 'ROW-'+str(n))
+          changed=stats['repair']+stats['ed2k']+stats['magnet']
+          skip=sum(map(len,problems.values()))
+          if changed+skip+stats['kept']!=len(rows):
+              fail('统计不一致。')
+          if changed:
+              data['updated_at']=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+              out=json.dumps(data,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf8')
+          size=len(out) if changed else db.stat().st_size
+          note(f"扫描 **{len(rows)}** 条，保留双字段一致的记录 {stats['kept']} 条，拟更新 **{changed}** 条，跳过 **{skip}** 条。")
+          note(f"新增 ed2k {stats['ed2k']} 条，新增磁力 {stats['magnet']} 条，补齐本站缺失字段 {stats['repair']} 条。片单约 {size/1048576:.2f} MiB。")
+          note('只核对编号和地址格式。未验证文件内容、可下载性或授权，未更改已确认和待确认状态。')
+          for reason,ids in problems.items():
+              listing=' '.join(ids)
+              if len(listing)>95000:
+                  listing=listing[:95000]+' …（其余省略）'
+              note(f'<details><summary>{reason}（{len(ids)} 条）</summary>\n\n<code>{listing}</code>\n\n</details>')
+          if size>=25*1024**2:
+              fail('接近或超过 Pages 单文件限制，请先分片。')
+          if mode==preview:
+              note('仅预览，未改变片单和每日开关。')
+              raise SystemExit
+          paths=[]
+          if changed:
+              db.write_bytes(out)
+              paths.append(db)
+          if mode==enable and not flag.exists():
+              flag.write_text('enabled\n',encoding='ascii')
+              paths.append(flag)
+          if paths:
+              commit(paths,f'补齐目录链接 · {changed} 条')
+          else:
+              note('没有变更，无需提交。')
+          note('每日自动补链接'+('已开启。' if flag.exists() else '未开启。'))
+          PY
